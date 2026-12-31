@@ -217,7 +217,25 @@ pub fn spacing(is_horiz: bool, cfg: &ShapeCfg) -> (i32, i32) {
 ///
 /// Conservative on purpose: it may forbid a fill that would have been legal, which is the right
 /// direction to be wrong in.
+///
+/// ⚠️ **A deliberate divergence: repeated until nothing changes.** The reference does it once. But what one
+/// round takes away can cut a region in two, and the halves of a U then face each other across its notch,
+/// which no round compared while they were one region. Seen on a routed block: two line ends of small fill
+/// 0.081 apart where 0.12 was asked for. Every round only takes away, so it ends; where the first round
+/// cuts nothing in two the result is the reference's.
 pub fn prune(area: &Poly90Set, space_x: i32, space_y: i32) -> Poly90Set {
+    let mut now = prune_once(area, space_x, space_y);
+    loop {
+        let next = prune_once(&now, space_x, space_y);
+        if next == now {
+            return now;
+        }
+        now = next;
+    }
+}
+
+/// One round of [`prune`], as the reference does it.
+fn prune_once(area: &Poly90Set, space_x: i32, space_y: i32) -> Poly90Set {
     // Every rectangle of every bloated region, with the region it is of. Where two of different
     // regions overlap is where two bloated regions do.
     let mut rects: Vec<(Rect, usize)> = Vec::new();
@@ -431,6 +449,24 @@ mod tests {
         )
     }
 
+    /// Rule: no two regions of the result are closer than the spacing, also when pruning itself parted them.
+    #[test]
+    fn halves_parted_by_pruning_are_kept_apart_too() {
+        // a U, its arms 6 apart, and a region under its bar that takes the bar away at spacing 8
+        let u = [Rect::new(0, 0, 26, 4), Rect::new(0, 4, 10, 40), Rect::new(16, 4, 26, 40)];
+        let area = Poly90Set::from_rects(&[u[0], u[1], u[2], Rect::new(8, -10, 18, -3)]);
+        let near = |s: &Poly90Set| {
+            let c: Vec<Rect> = s.components().iter().map(|c| c.bounds().unwrap()).collect();
+            c.iter().enumerate().any(|(i, a)| c[..i].iter().any(|b| {
+                a.x0.max(b.x0) - a.x1.min(b.x1) < 8 && a.y0.max(b.y0) - a.y1.min(b.y1) < 8
+            }))
+        };
+        assert!(near(&prune_once(&area, 8, 8)), "one round must leave the arms too close, or this tests nothing");
+        let kept = prune(&area, 8, 8);
+        assert!(!near(&kept));
+        assert!(kept.area() > 0);
+    }
+
     /// How `prune` was written first, region against region: the result the sweep must give.
     fn prune_by_pairs(area: &Poly90Set, space_x: i32, space_y: i32) -> Poly90Set {
         let pieces: Vec<Poly90Set> = area
@@ -521,7 +557,7 @@ mod tests {
                 .collect();
             let area = Poly90Set::from_rects(&rects);
             let (sx, sy) = (next(9), next(9));
-            let swept = prune(&area, sx, sy);
+            let swept = prune_once(&area, sx, sy);
             assert_eq!(swept, prune_by_pairs(&area, sx, sy), "round {round}: spacing {sx} {sy}");
             cut += usize::from(swept != area);
         }
