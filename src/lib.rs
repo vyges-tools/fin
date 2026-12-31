@@ -218,74 +218,33 @@ pub fn spacing(is_horiz: bool, cfg: &ShapeCfg) -> (i32, i32) {
 /// Conservative on purpose: it may forbid a fill that would have been legal, which is the right
 /// direction to be wrong in.
 pub fn prune(area: &Poly90Set, space_x: i32, space_y: i32) -> Poly90Set {
-    let pieces: Vec<Poly90Set> = area
-        .polygons()
-        .into_iter()
-        .map(|p| {
-            let mut s = Poly90Set::from_rects(&outline_rects(&p.outer));
-            for h in &p.holes {
-                s = s.difference(&Poly90Set::from_rects(&outline_rects(h)));
+    // Every rectangle of every bloated region, with the region it is of. Where two of different
+    // regions overlap is where two bloated regions do.
+    let mut rects: Vec<(Rect, usize)> = Vec::new();
+    for (k, c) in area.components().iter().enumerate() {
+        rects.extend(c.bloat(space_x, space_x, space_y, space_y).rects().into_iter().map(|r| (r, k)));
+    }
+    rects.sort_unstable_by_key(|(r, _)| (r.x0, r.y0));
+    // Swept in x; the open rectangles are kept by band of y, so that a rectangle meets its neighbours only.
+    let Some((lo, hi)) = rects.iter().map(|(r, _)| (r.y0, r.y1)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) else {
+        return area.clone();
+    };
+    let band = ((hi - lo) / 1024).max(1);
+    let mut open: Vec<Vec<(Rect, usize)>> = vec![Vec::new(); ((hi - lo) / band + 1) as usize];
+    let mut overlaps: Vec<Rect> = Vec::new();
+    for &(r, k) in &rects {
+        for b in &mut open[((r.y0 - lo) / band) as usize..=((r.y1 - 1 - lo) / band) as usize] {
+            b.retain(|(o, _)| o.x1 > r.x0);
+            for (o, ok) in b.iter() {
+                let both = Rect::new(o.x0.max(r.x0), o.y0.max(r.y0), o.x1.min(r.x1), o.y1.min(r.y1));
+                if *ok != k && !both.is_empty() {
+                    overlaps.push(both);
+                }
             }
-            s.bloat(space_x, space_x, space_y, space_y)
-        })
-        .collect();
-
-    let mut overlaps = Poly90Set::new();
-    for i in 0..pieces.len() {
-        for j in (i + 1)..pieces.len() {
-            overlaps = overlaps.union(&pieces[i].intersection(&pieces[j]));
+            b.push((r, k));
         }
     }
-    area.difference(&overlaps)
-}
-
-/// A rectilinear outline as the rectangles it encloses.
-///
-/// Rebuilt through the slab decomposition rather than trusted as a polygon: `Poly90Set` is the
-/// only thing that knows how to turn an outline back into area.
-fn outline_rects(outline: &[vyges_loom::poly90::Point]) -> Vec<Rect> {
-    // A rectilinear outline's bounding box, cut by every vertex coordinate, then tested for
-    // membership — correct for any rectilinear shape, and these outlines are small.
-    let (xs, ys): (Vec<i32>, Vec<i32>) = (
-        {
-            let mut v: Vec<i32> = outline.iter().map(|p| p.x).collect();
-            v.sort_unstable();
-            v.dedup();
-            v
-        },
-        {
-            let mut v: Vec<i32> = outline.iter().map(|p| p.y).collect();
-            v.sort_unstable();
-            v.dedup();
-            v
-        },
-    );
-    let mut out = Vec::new();
-    for wx in xs.windows(2) {
-        for wy in ys.windows(2) {
-            let (cx, cy) = ((wx[0] + wx[1]) / 2, (wy[0] + wy[1]) / 2);
-            if point_in_outline(outline, cx, cy) {
-                out.push(Rect::new(wx[0], wy[0], wx[1], wy[1]));
-            }
-        }
-    }
-    out
-}
-
-fn point_in_outline(outline: &[vyges_loom::poly90::Point], x: i32, y: i32) -> bool {
-    let n = outline.len();
-    let mut inside = false;
-    for i in 0..n {
-        let (a, b) = (outline[i], outline[(i + 1) % n]);
-        if (a.y > y) != (b.y > y) {
-            let t = (y - a.y) as i64;
-            let x_at = a.x as i64 + (b.x - a.x) as i64 * t / (b.y - a.y) as i64;
-            if x_at > x as i64 {
-                inside = !inside;
-            }
-        }
-    }
-    inside
+    area.difference(&Poly90Set::from_rects(&overlaps))
 }
 
 /// The verdict word for a run that placed `fills` shapes.
@@ -378,12 +337,8 @@ pub fn fill_area(
             space_y,
         );
 
-        let mut placed = Poly90Set::new();
-        for piece in pruned.polygons() {
-            let sub = Poly90Set::from_rects(&outline_rects(&piece.outer));
-            let sub = piece.holes.iter().fold(sub, |acc, hole| {
-                acc.difference(&Poly90Set::from_rects(&outline_rects(hole)))
-            });
+        let mut rects_placed: Vec<Rect> = Vec::new();
+        for sub in pruned.components() {
             let Some(b) = sub.bounds() else { continue };
 
             // F7: a fixed grid from the bounding box. Upstream notes KLayout sweeps the origin
@@ -426,8 +381,9 @@ pub fn fill_area(
                     needs_opc,
                 });
             }
-            placed = placed.union(&whole);
+            rects_placed.extend(whole.rects());
         }
+        let placed = Poly90Set::from_rects(&rects_placed);
 
         // Keep the next size down clear of what was just placed, by the fill-to-fill spacing.
         remaining = remaining.difference(&placed.bloat(space_x, space_x, space_y, space_y));
@@ -473,6 +429,103 @@ mod tests {
                 .map(|&(a, b, c, d)| Rect::new(a, b, c, d))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// How `prune` was written first, region against region: the result the sweep must give.
+    fn prune_by_pairs(area: &Poly90Set, space_x: i32, space_y: i32) -> Poly90Set {
+        let pieces: Vec<Poly90Set> = area
+            .polygons()
+            .into_iter()
+            .map(|p| {
+                let mut s = Poly90Set::from_rects(&outline_rects(&p.outer));
+                for h in &p.holes {
+                    s = s.difference(&Poly90Set::from_rects(&outline_rects(h)));
+                }
+                s.bloat(space_x, space_x, space_y, space_y)
+            })
+            .collect();
+
+        let mut overlaps = Poly90Set::new();
+        for i in 0..pieces.len() {
+            for j in (i + 1)..pieces.len() {
+                overlaps = overlaps.union(&pieces[i].intersection(&pieces[j]));
+            }
+        }
+        area.difference(&overlaps)
+    }
+
+    /// A rectilinear outline as the rectangles it encloses.
+    ///
+    /// Rebuilt through the slab decomposition rather than trusted as a polygon: `Poly90Set` is the
+    /// only thing that knows how to turn an outline back into area.
+    fn outline_rects(outline: &[vyges_loom::poly90::Point]) -> Vec<Rect> {
+        // A rectilinear outline's bounding box, cut by every vertex coordinate, then tested for
+        // membership — correct for any rectilinear shape, and these outlines are small.
+        let (xs, ys): (Vec<i32>, Vec<i32>) = (
+            {
+                let mut v: Vec<i32> = outline.iter().map(|p| p.x).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            },
+            {
+                let mut v: Vec<i32> = outline.iter().map(|p| p.y).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            },
+        );
+        let mut out = Vec::new();
+        for wx in xs.windows(2) {
+            for wy in ys.windows(2) {
+                let (cx, cy) = ((wx[0] + wx[1]) / 2, (wy[0] + wy[1]) / 2);
+                if point_in_outline(outline, cx, cy) {
+                    out.push(Rect::new(wx[0], wy[0], wx[1], wy[1]));
+                }
+            }
+        }
+        out
+    }
+
+    fn point_in_outline(outline: &[vyges_loom::poly90::Point], x: i32, y: i32) -> bool {
+        let n = outline.len();
+        let mut inside = false;
+        for i in 0..n {
+            let (a, b) = (outline[i], outline[(i + 1) % n]);
+            if (a.y > y) != (b.y > y) {
+                let t = (y - a.y) as i64;
+                let x_at = a.x as i64 + (b.x - a.x) as i64 * t / (b.y - a.y) as i64;
+                if x_at > x as i64 {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+
+    /// Rule: the sweep forbids exactly what comparing every two regions forbids.
+    #[test]
+    fn pruning_by_sweep_is_pruning_by_pairs() {
+        let mut at = 5u64;
+        let mut next = |n: u64| {
+            at = at.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((at >> 33) % n) as i32
+        };
+        let mut cut = 0;
+        for round in 0..150 {
+            let rects: Vec<Rect> = (0..4 + round % 30)
+                .map(|_| {
+                    let (x, y) = (next(400), next(400));
+                    Rect::new(x, y, x + 1 + next(60), y + 1 + next(60))
+                })
+                .collect();
+            let area = Poly90Set::from_rects(&rects);
+            let (sx, sy) = (next(9), next(9));
+            let swept = prune(&area, sx, sy);
+            assert_eq!(swept, prune_by_pairs(&area, sx, sy), "round {round}: spacing {sx} {sy}");
+            cut += usize::from(swept != area);
+        }
+        assert!(cut > 50, "most rounds must have something to forbid: {cut}");
     }
 
     #[test]

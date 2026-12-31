@@ -479,7 +479,7 @@ fn plan_layer_counted(
     // fill a sub-spacing distance from a neighbouring region — see the test below.
     let (sx, sy) = spacing(is_horiz, &cfg.non_opc);
     let area = prune(&bounds.difference(&occupied.bloat(s, s, s, s)), sx, sy);
-    counts.non_opc_areas = area.polygons().len();
+    counts.non_opc_areas = area.components().len();
     let mut out = fill_area(
         &area,
         is_horiz,
@@ -504,7 +504,7 @@ fn plan_layer_counted(
             osx,
             osy,
         );
-        counts.opc_areas = Some(opc_area.polygons().len());
+        counts.opc_areas = Some(opc_area.components().len());
         out.extend(fill_area(
             &opc_area,
             is_horiz,
