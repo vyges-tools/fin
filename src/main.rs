@@ -50,6 +50,7 @@ OPTIONS:
   --out-odb FILE   write the database here (default: IN PLACE, over the input)
   --out-def FILE   also write the result as DEF (for diffing against a golden)
   --dry-run        report what would be filled, write nothing
+  --ignore-pins    fill over a pin of the block that no wire covers, as the reference does (to compare with it)
   -o FILE          write the report to FILE instead of stdout
   --json           emit JSON (the default)
   --describe       print a machine-readable JSON description of the command
@@ -94,7 +95,7 @@ const DESCRIBE: &str = r#"{
       "Validated against the reference density fill at a pinned commit across six cases covering a power grid, a macro, a non-rectangular core, a restricted --area and a multi-mask rules file: every fill shape matches in layer, mask, OPC flag and coordinates.",
       "Also checked against invariants that need no reference: every fill is a whole shape of a size the rules declare, and no two fills on a layer overlap. Those hold of any correct fill.",
       "Existing fill is CLEARED before filling: fill is regenerated wholesale, never patched, so re-running is idempotent rather than cumulative.",
-      "Non-fill area is the union, per layer, of every placed instance's shapes, every net's routed wire boxes (vias decomposed), and every obstruction. A layer the rules do not mention is skipped and reported.",
+      "Non-fill area is the union, per layer, of every placed instance's shapes, every net's routed wire boxes (vias decomposed), every pin of the block, and every obstruction marked for fill. The pins are our addition: the reference leaves them out and fills over a pin that no wire covers (--ignore-pins does the same). A layer the rules do not mention is skipped and reported.",
       "The tiling is a fixed grid anchored at each sub-area's bounding box. The reference notes KLayout sweeps the tile origin looking for maximum fill and does not do so; neither does this, so fill density is not maximal by construction.",
       "prune() is conservative: it forbids fill near two regions that are closer than the fill spacing, which may exclude a position that would in fact have been legal.",
       "OPC fill is placed only where the rules state an `opc` section, and only after non-OPC fill, clearing both the design and the fill just placed.",
@@ -139,6 +140,7 @@ struct Opts {
     odb: String,
     keys: Vec<(String, String)>,
     dry_run: bool,
+    ignore_pins: bool,
 }
 
 impl Opts {
@@ -157,7 +159,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--dry-run" | "--json" => {}
+            "--dry-run" | "--json" | "--ignore-pins" => {}
             a if a.starts_with("--") || a == "-o" => {
                 i += 1;
                 let v = args
@@ -172,16 +174,17 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         i += 1;
     }
     o.dry_run = args.iter().any(|a| a == "--dry-run");
+    o.ignore_pins = args.iter().any(|a| a == "--ignore-pins");
     o.odb = odb.ok_or("a path to a .odb is required")?;
     Ok(o)
 }
 
 /// Everything already occupying a layer: the design's own metal, which fill must not touch.
 ///
-/// Instance shapes, routed wires and `+ FILLS` obstructions are all needed — miss one and fill
+/// Instance shapes, routed wires, the block's own pins and `+ FILLS` obstructions are all needed — miss one and fill
 /// lands on top of it. Routing obstructions are deliberately NOT included; see the loop below. Collected once for every layer in a single pass, because each source is a whole-database
 /// walk and doing it per layer would repeat that walk for every layer in the stack.
-fn non_fill_by_layer(db: &Db) -> std::collections::BTreeMap<i64, Vec<Rect>> {
+fn non_fill_by_layer(db: &Db, ignore_pins: bool) -> std::collections::BTreeMap<i64, Vec<Rect>> {
     let mut by_layer: std::collections::BTreeMap<i64, Vec<Rect>> = Default::default();
     let mut add = |layer: i64, x0: i32, y0: i32, x1: i32, y1: i32| {
         if x1 > x0 && y1 > y0 {
@@ -215,6 +218,16 @@ fn non_fill_by_layer(db: &Db) -> std::collections::BTreeMap<i64, Vec<Rect>> {
         // enclosure count as metal on the layers above and below it.
         for b in db.net_wire_boxes(&net) {
             add(b.layer, b.x0, b.y0, b.x1, b.y1);
+        }
+    }
+    // The block's own pins. ⚠️ The reference leaves them out, which goes unseen while a wire runs over every pin. An unused
+    // port has a pin and no wire, and fill was laid on it: a short to whatever is wired there from outside.
+    let terms = if ignore_pins { Vec::new() } else { db.bterm_names() };
+    for term in terms {
+        for pin in 0..db.num_bterm_get_b_pins(&term) {
+            for (layer, x0, y0, x1, y1) in db.bpin_layer_boxes(&term, pin).unwrap_or_default() {
+                add(layer, x0, y0, x1, y1);
+            }
         }
     }
     by_layer
@@ -316,7 +329,7 @@ fn density_fill(args: &[String]) -> ExitCode {
         }
     }
 
-    let non_fill = non_fill_by_layer(&db);
+    let non_fill = non_fill_by_layer(&db, opts.ignore_pins);
     let bounds_set = Poly90Set::from_rects(&[bounds]);
     let mut planned: Vec<(String, Fill)> = Vec::new();
     let mut skipped = Vec::new();
@@ -733,6 +746,22 @@ mod tests {
             let clear = f.rect.x1 + 300 <= wire.x0 || wire.x1 + 300 <= f.rect.x0;
             assert!(clear, "fill {:?} is within 300 of the wire", f.rect);
         }
+    }
+
+    #[test]
+    fn a_pin_without_a_wire_is_kept_clear() {
+        let dir = std::env::temp_dir().join(format!("vyges-fin-pin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (lef, def) = (dir.join("t.lef"), dir.join("t.def"));
+        std::fs::write(&lef, "VERSION 5.8 ;\nUNITS\n DATABASE MICRONS 1000 ;\nEND UNITS\nMANUFACTURINGGRID 0.005 ;\nLAYER met1\n TYPE ROUTING ;\n DIRECTION HORIZONTAL ;\n PITCH 0.4 ;\n WIDTH 0.2 ;\n SPACING 0.2 ;\nEND met1\nEND LIBRARY\n").unwrap();
+        std::fs::write(&def, "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 5000 5000 ) ;\nPINS 1 ;\n- spare + NET spare + DIRECTION INPUT + USE SIGNAL\n  + PORT\n    + LAYER met1 ( -100 0 ) ( 100 400 )\n    + PLACED ( 2000 0 ) N ;\nEND PINS\nNETS 1 ;\n- spare ( PIN spare ) + USE SIGNAL ;\nEND NETS\nEND DESIGN\n").unwrap();
+        let mut db = Db::new();
+        db.read_lef(&lef).unwrap();
+        db.read_def(&def, "default").unwrap();
+        let taken: Vec<Rect> = non_fill_by_layer(&db, false).into_values().flatten().collect();
+        assert!(non_fill_by_layer(&db, true).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(taken, vec![Rect::new(1900, 0, 2100, 400)]);
     }
 
     #[test]

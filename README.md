@@ -21,7 +21,8 @@ fill.
 
 For each layer the rules mention, in order of the shape sizes given:
 
-1. take the fill area (the core, or `--area`) minus the design's own metal, bloated by the
+1. take the fill area (the core, or `--area`) minus the design's own metal (cells, power, wires, the
+   block's pins — also a pin no wire goes to — and `+ FILLS` obstructions), bloated by the
    fill-to-design spacing;
 2. **shrink then bloat** by half the shape — which deletes anything too small to hold it and
    breaks big regions into pieces small enough to tile;
